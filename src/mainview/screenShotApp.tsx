@@ -752,8 +752,6 @@ export default function ScreenshotApp() {
         </label>
       </div> */}
 
-
-
       {/* 全屏 Canvas 容器 */}
       <div
         ref={containerRef}

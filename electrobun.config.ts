@@ -17,7 +17,7 @@ export default {
 		copy: {
 			"dist/index.html": "views/mainview/index.html",
 			"dist/assets": "views/mainview/assets",
-			"src/mainview/screenshot.html": "views/mainview/screenshot.html",
+			"dist/screenshot.html": "views/mainview/screenshot.html",
 		},
 		// Ignore Vite output in watch mode — HMR handles view rebuilds separately
 		watchIgnore: ["dist/**"],

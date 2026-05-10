@@ -201,8 +201,18 @@ const handleCapture = async () => {
 
 // --- 程序启动入口 ---
 const tray = new Tray({ title: "Tray App" });
-tray.setMenu([{ type: "divider" }]);
+tray.setMenu([{ type: "divider" ,},	{ type: "normal", label: "Quit", action: "quit" },]);
+// Handle menu item clicks
+tray.on("tray-clicked", (event: any) => {
+	const action = event.data?.action;
 
+	switch (action) {
+		case "quit":
+			tray.remove();
+			process.exit(0);
+			break;
+	}
+});
 // 预创建窗口提高首次打开速度
 initScreenshotWindow();
 
