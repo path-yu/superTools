@@ -4,12 +4,11 @@ import {
   GlobalShortcut,
   BrowserView,
   Tray,
+  Utils,
 } from "electrobun/bun";
-import { join } from "path";
 import  {MyWebviewRPCType} from "../mainview/type";
 const DEV_SERVER_PORT = 5173;
 const DEV_SERVER_URL = `http://localhost:${DEV_SERVER_PORT}`;
-const screenshotPath = join(process.cwd(), "screenshot.png");
 
 let screenWindow: BrowserWindow | null = null;
 

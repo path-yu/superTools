@@ -28,6 +28,7 @@ type Tool = "select" | "rect" | "circle" | "arrow" | "brush" | "text"
 export default function ScreenshotApp() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const textInputRef = useRef<HTMLInputElement>(null)
   const [image, setImage] = useState<HTMLImageElement | null>(null)
   const [isSelecting, setIsSelecting] = useState(false)
   const [selection, setSelection] = useState<SelectionRect | null>(null)
@@ -48,6 +49,11 @@ export default function ScreenshotApp() {
   const [textInput, setTextInput] = useState("")
   const [textPosition, setTextPosition] = useState<{ x: number; y: number } | null>(null)
 
+  // 标注拖拽状态
+  const [isDraggingAnnotation, setIsDraggingAnnotation] = useState(false)
+  const [draggingAnnotationId, setDraggingAnnotationId] = useState<string | null>(null)
+  const [annotationDragOffset, setAnnotationDragOffset] = useState({ x: 0, y: 0 })
+
   const [windowSize, setWindowSize] = useState({ width: 0, height: 0 })
 
   // 工具栏显示控制 - 只有在非拖拽/调整状态时显示
@@ -57,6 +63,13 @@ export default function ScreenshotApp() {
   const [isDraggingToolbar, setIsDraggingToolbar] = useState(false)
   const [toolbarDragOffset, setToolbarDragOffset] = useState({ x: 0, y: 0 })
   const [customToolbarPos, setCustomToolbarPos] = useState<{ x: number; y: number } | null>(null)
+  
+  // 保存成功弹窗状态
+  const [showSaveSuccess, setShowSaveSuccess] = useState(false)
+  
+  // 正在编辑的原文字标注（用于取消时恢复）
+  const [editingAnnotation, setEditingAnnotation] = useState<Annotation | null>(null)
+
   const resetData = () => {
     setSelection(null)
     setStartPoint({ x: 0, y: 0 })
@@ -67,6 +80,7 @@ export default function ScreenshotApp() {
     setSelectionComplete(false)
     setAnnotations([])
     setCurrentTool("select");
+    setCustomToolbarPos(null)
   }
   // 监听窗口大小变化
   useEffect(() => {
@@ -77,6 +91,19 @@ export default function ScreenshotApp() {
     window.addEventListener("resize", handleResize)
     return () => window.removeEventListener("resize", handleResize)
   }, [])
+
+  // 文字输入弹窗打开时自动聚焦
+  useEffect(() => {
+    if (textPosition) {
+      // 使用 setTimeout 确保 DOM 已经渲染
+      const timer = setTimeout(() => {
+        textInputRef.current?.focus()
+        // 选中所有文字以便直接替换
+        textInputRef.current?.select()
+      }, 50)
+      return () => clearTimeout(timer)
+    }
+  }, [textPosition])
   const handleImageData = (event: CustomEventInit) => {
     const img = new Image();
     img.crossOrigin = "anonymous"
@@ -287,6 +314,149 @@ export default function ScreenshotApp() {
     }
   }
 
+  // 检测鼠标是否点击了某个标注
+  const getClickedAnnotation = (mouseX: number, mouseY: number): string | null => {
+    if (!selection || !selectionComplete || currentTool !== "select") return null
+
+    const normalized = normalizeSelection(selection)
+    
+    for (let i = annotations.length - 1; i >= 0; i--) {
+      const annotation = annotations[i]
+      
+      if (annotation.type === "rect" || annotation.type === "circle") {
+        if (annotation.points.length >= 2) {
+          const [start, end] = annotation.points
+          const minX = Math.min(start.x, end.x)
+          const minY = Math.min(start.y, end.y)
+          const maxX = Math.max(start.x, end.x)
+          const maxY = Math.max(start.y, end.y)
+          
+          if (mouseX >= minX && mouseX <= maxX && mouseY >= minY && mouseY <= maxY) {
+            return annotation.id
+          }
+        }
+      } else if (annotation.type === "arrow") {
+        if (annotation.points.length >= 2) {
+          const [start, end] = annotation.points
+          const threshold = 10
+          
+          const dist = pointToLineDistance(mouseX, mouseY, start.x, start.y, end.x, end.y)
+          if (dist < threshold) {
+            return annotation.id
+          }
+        }
+      } else if (annotation.type === "brush") {
+        if (annotation.points.length >= 2) {
+          const threshold = annotation.strokeWidth + 5
+          
+          for (let j = 0; j < annotation.points.length - 1; j++) {
+            const start = annotation.points[j]
+            const end = annotation.points[j + 1]
+            const dist = pointToLineDistance(mouseX, mouseY, start.x, start.y, end.x, end.y)
+            if (dist < threshold) {
+              return annotation.id
+            }
+          }
+        }
+      } else if (annotation.type === "text") {
+        if (annotation.points.length >= 1 && annotation.text) {
+          const [pos] = annotation.points
+          const textWidth = annotation.text.length * annotation.strokeWidth * 4
+          const textHeight = annotation.strokeWidth * 8
+          
+          if (mouseX >= pos.x && mouseX <= pos.x + textWidth && 
+              mouseY >= pos.y - textHeight && mouseY <= pos.y) {
+            return annotation.id
+          }
+        }
+      }
+    }
+    
+    return null
+  }
+
+  // 计算点到线段的距离
+  const pointToLineDistance = (px: number, py: number, x1: number, y1: number, x2: number, y2: number): number => {
+    const A = px - x1
+    const B = py - y1
+    const C = x2 - x1
+    const D = y2 - y1
+
+    const dot = A * C + B * D
+    const lenSq = C * C + D * D
+    let param = -1
+
+    if (lenSq !== 0) param = dot / lenSq
+
+    let xx, yy
+
+    if (param < 0) {
+      xx = x1
+      yy = y1
+    } else if (param > 1) {
+      xx = x2
+      yy = y2
+    } else {
+      xx = x1 + param * C
+      yy = y1 + param * D
+    }
+
+    const dx = px - xx
+    const dy = py - yy
+    return Math.sqrt(dx * dx + dy * dy)
+  }
+
+  // 计算标注的边界框
+  const getAnnotationBounds = (annotation: Annotation): { minX: number; minY: number; maxX: number; maxY: number } => {
+    if (annotation.type === "text") {
+      // 文字标注：point[0] 是文字左下角位置
+      const pos = annotation.points[0]
+      const text = annotation.text || ""
+      const textWidth = text.length * annotation.strokeWidth * 4
+      const textHeight = annotation.strokeWidth * 8
+      return {
+        minX: pos.x,
+        minY: pos.y - textHeight,
+        maxX: pos.x + textWidth,
+        maxY: pos.y
+      }
+    } else if (annotation.type === "rect" || annotation.type === "circle") {
+      // 矩形和圆形：由两个点决定对角
+      const [start, end] = annotation.points
+      return {
+        minX: Math.min(start.x, end.x),
+        minY: Math.min(start.y, end.y),
+        maxX: Math.max(start.x, end.x),
+        maxY: Math.max(start.y, end.y)
+      }
+    } else if (annotation.type === "arrow") {
+      // 箭头：需要考虑箭头头部的大小
+      const [start, end] = annotation.points
+      const headLength = 15
+      const angle = Math.atan2(end.y - start.y, end.x - start.x)
+      const head1X = end.x - headLength * Math.cos(angle - Math.PI / 6)
+      const head1Y = end.y - headLength * Math.sin(angle - Math.PI / 6)
+      const head2X = end.x - headLength * Math.cos(angle + Math.PI / 6)
+      const head2Y = end.y - headLength * Math.sin(angle + Math.PI / 6)
+      return {
+        minX: Math.min(start.x, end.x, head1X, head2X),
+        minY: Math.min(start.y, end.y, head1Y, head2Y),
+        maxX: Math.max(start.x, end.x, head1X, head2X),
+        maxY: Math.max(start.y, end.y, head1Y, head2Y)
+      }
+    } else {
+      // 画笔：所有点的边界
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+      annotation.points.forEach(p => {
+        minX = Math.min(minX, p.x)
+        minY = Math.min(minY, p.y)
+        maxX = Math.max(maxX, p.x)
+        maxY = Math.max(maxY, p.y)
+      })
+      return { minX, minY, maxX, maxY }
+    }
+  }
+
   // 检测鼠标在哪个调整手柄上
   const getResizeHandle = (mouseX: number, mouseY: number): ResizeHandle => {
     if (!selection || !selectionComplete || currentTool !== "select") return null
@@ -354,16 +524,54 @@ export default function ScreenshotApp() {
       setResizeHandle(handle)
       setDragStart(pos)
       setShowToolbar(false)
-    } else if (isInsideSelection(pos.x, pos.y) && selectionComplete && currentTool === "select") {
-      setIsDragging(true)
-      setDragStart(pos)
-      setShowToolbar(false)
-    } else if (currentTool === "select") {
-      setIsSelecting(true)
-      setStartPoint(pos)
-      setSelection({ x: pos.x, y: pos.y, width: 0, height: 0 })
-      setSelectionComplete(false)
-      setAnnotations([])
+    } else {
+      const annotationId = getClickedAnnotation(pos.x, pos.y)
+      if (annotationId) {
+        const annotation = annotations.find(a => a.id === annotationId)
+        if (annotation && annotation.points.length > 0) {
+          // 单击标注执行拖拽
+          const firstPoint = annotation.points[0]
+          setAnnotationDragOffset({
+            x: pos.x - firstPoint.x,
+            y: pos.y - firstPoint.y
+          })
+          setDraggingAnnotationId(annotationId)
+          setIsDraggingAnnotation(true)
+          setShowToolbar(false)
+          return
+        }
+      } else if (isInsideSelection(pos.x, pos.y) && selectionComplete && currentTool === "select") {
+        setIsDragging(true)
+        setDragStart(pos)
+        setShowToolbar(false)
+      } else if (currentTool === "select") {
+        setIsSelecting(true)
+        setStartPoint(pos)
+        setSelection({ x: pos.x, y: pos.y, width: 0, height: 0 })
+        setSelectionComplete(false)
+        setAnnotations([])
+      }
+    }
+  }
+
+  // 双击编辑文字标注
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!selectionComplete || currentTool !== "select") return
+    
+    const pos = getMousePos(e)
+    const annotationId = getClickedAnnotation(pos.x, pos.y)
+    
+    if (annotationId) {
+      const annotation = annotations.find(a => a.id === annotationId)
+      // 只有文字标注才能编辑
+      if (annotation && annotation.type === "text") {
+        // 保存原标注以便取消时恢复
+        setEditingAnnotation(annotation)
+        setTextPosition({ x: annotation.points[0].x, y: annotation.points[0].y })
+        setTextInput(annotation.text || "")
+        // 删除原来的文字标注，用户编辑后会重新创建
+        setAnnotations(annotations.filter(a => a.id !== annotationId))
+      }
     }
   }
 
@@ -376,7 +584,8 @@ export default function ScreenshotApp() {
     if (canvas) {
       const handle = getResizeHandle(pos.x, pos.y)
       const isInside = isInsideSelection(pos.x, pos.y)
-      canvas.style.cursor = getCursorStyle(handle, isInside)
+      const annotationId = getClickedAnnotation(pos.x, pos.y)
+      canvas.style.cursor = annotationId && currentTool === "select" ? "move" : getCursorStyle(handle, isInside)
     }
 
     // 绘制标注
@@ -392,6 +601,47 @@ export default function ScreenshotApp() {
           points: [currentAnnotation.points[0], pos],
         })
       }
+      return
+    }
+
+    // 拖拽标注
+    if (isDraggingAnnotation && draggingAnnotationId && selection) {
+      const normalized = normalizeSelection(selection)
+      const targetX = pos.x - annotationDragOffset.x
+      const targetY = pos.y - annotationDragOffset.y
+
+      setAnnotations(annotations.map(annotation => {
+        if (annotation.id !== draggingAnnotationId) return annotation
+
+        // 使用统一的函数计算标注边界
+        const { minX, minY, maxX, maxY } = getAnnotationBounds(annotation)
+
+        // 计算标注的宽度和高度
+        const width = maxX - minX
+        const height = maxY - minY
+
+        // 计算标注可以移动的边界
+        const leftBoundary = normalized.x
+        const rightBoundary = normalized.x + normalized.width - width
+        const topBoundary = normalized.y
+        const bottomBoundary = normalized.y + normalized.height - height
+
+        // 将目标位置限制在边界内
+        const finalX = Math.max(leftBoundary, Math.min(targetX, rightBoundary))
+        const finalY = Math.max(topBoundary, Math.min(targetY, bottomBoundary))
+
+        // 计算偏移量
+        const offsetX = finalX - annotation.points[0].x
+        const offsetY = finalY - annotation.points[0].y
+
+        return {
+          ...annotation,
+          points: annotation.points.map(p => ({
+            x: p.x + offsetX,
+            y: p.y + offsetY
+          }))
+        }
+      }))
       return
     }
 
@@ -462,7 +712,7 @@ export default function ScreenshotApp() {
 
       setSelection(newSelection)
     }
-  }, [isSelecting, isDragging, isResizing, isDrawing, selection, startPoint, dragStart, resizeHandle, selectionComplete, currentAnnotation, currentTool])
+  }, [isSelecting, isDragging, isResizing, isDrawing, selection, startPoint, dragStart, resizeHandle, selectionComplete, currentAnnotation, currentTool, isDraggingAnnotation, draggingAnnotationId, annotationDragOffset, annotations])
 
   // 鼠标松开
   const handleMouseUp = () => {
@@ -473,6 +723,8 @@ export default function ScreenshotApp() {
       }
       setCurrentAnnotation(null)
       setIsDrawing(false)
+      // 完成标注绘制后自动切换回选择工具，便于拖拽标注
+      setCurrentTool("select")
       return
     }
 
@@ -492,12 +744,14 @@ export default function ScreenshotApp() {
     setIsDragging(false)
     setIsResizing(false)
     setResizeHandle(null)
+    setIsDraggingAnnotation(false)
+    setDraggingAnnotationId(null)
     if (selectionComplete && selection) {
       setShowToolbar(true)
     }
   }
 
-  // 添加文字����注
+  // 添加文字标注
   const handleAddText = () => {
     if (textPosition && textInput.trim()) {
       const newAnnotation: Annotation = {
@@ -511,7 +765,21 @@ export default function ScreenshotApp() {
       setAnnotations([...annotations, newAnnotation])
       setTextInput("")
       setTextPosition(null)
+      setEditingAnnotation(null)
+       // 完成标注绘制后自动切换回选择工具，便于拖拽标注
+      setCurrentTool("select")
     }
+  }
+
+  // 取消文字编辑
+  const handleCancelTextEdit = () => {
+    // 如果是编辑模式，恢复原标注
+    if (editingAnnotation) {
+      setAnnotations([...annotations, editingAnnotation])
+      setEditingAnnotation(null)
+    }
+    setTextInput("")
+    setTextPosition(null)
   }
 
   // 撤销最后一个标注
@@ -582,8 +850,15 @@ export default function ScreenshotApp() {
       await navigator.clipboard.write([
         new ClipboardItem({ "image/png": blob })
       ]);
-      // 关闭截图窗口
-      getElectroView().rpc?.request.closeScreenshotWindow()
+      
+      // 显示保存成功弹窗
+      setShowSaveSuccess(true)
+      resetData()
+      // 等待500ms后关闭窗口
+      setTimeout(() => {
+        setShowSaveSuccess(false)
+        getElectroView().rpc?.request.closeScreenshotWindow()
+      }, 1000)
     }
   }
 
@@ -637,44 +912,53 @@ export default function ScreenshotApp() {
 
   // 工具栏拖拽开始
   const handleToolbarMouseDown = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('button')) return
+    // 排除按钮和输入元素（如滑块），防止拖拽工具栏时触发其他交互
+    const target = e.target as HTMLElement
+    if (target.closest('button') || target.tagName === 'INPUT') return
 
     e.preventDefault()
     const container = containerRef.current
     if (!container) return
 
+    const toolbarElement = e.currentTarget as HTMLElement
+    const containerRect = container.getBoundingClientRect()
+    const toolbarRect = toolbarElement.getBoundingClientRect()
+
+    const currentToolbarX = toolbarRect.left - containerRect.left
+    const currentToolbarY = toolbarRect.top - containerRect.top
+
     setIsDraggingToolbar(true)
     setToolbarDragOffset({
-      x: e.clientX - container.getBoundingClientRect().left - (customToolbarPos?.x || 0),
-      y: e.clientY - container.getBoundingClientRect().top - (customToolbarPos?.y || 0),
+      x: e.clientX - containerRect.left - currentToolbarX,
+      y: e.clientY - containerRect.top - currentToolbarY,
     })
   }
 
+  const handleContainerMouseMove = (e: MouseEvent) => {
+    const container = containerRef.current
+    if (!container) return
+
+    const rect = container.getBoundingClientRect()
+    const x = e.clientX - rect.left - toolbarDragOffset.x
+    const y = e.clientY - rect.top - toolbarDragOffset.y
+
+    setCustomToolbarPos({ x, y })
+  }
+
+  const handleContainerMouseUp = () => {
+    setIsDraggingToolbar(false)
+  }
   // 工具栏拖拽移动
   useEffect(() => {
     if (!isDraggingToolbar) return
 
-    const handleMouseMove = (e: MouseEvent) => {
-      const container = containerRef.current
-      if (!container) return
 
-      const rect = container.getBoundingClientRect()
-      const x = e.clientX - rect.left - toolbarDragOffset.x
-      const y = e.clientY - rect.top - toolbarDragOffset.y
-
-      setCustomToolbarPos({ x, y })
-    }
-
-    const handleMouseUp = () => {
-      setIsDraggingToolbar(false)
-    }
-
-    window.addEventListener('mousemove', handleMouseMove)
-    window.addEventListener('mouseup', handleMouseUp)
+    window.addEventListener('mousemove', handleContainerMouseMove)
+    window.addEventListener('mouseup', handleContainerMouseUp)
 
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove)
-      window.removeEventListener('mouseup', handleMouseUp)
+      window.removeEventListener('mousemove', handleContainerMouseMove)
+      window.removeEventListener('mouseup', handleContainerMouseUp)
     }
   }, [isDraggingToolbar, toolbarDragOffset])
 
@@ -738,19 +1022,6 @@ export default function ScreenshotApp() {
 
   return (
     <div className="fixed inset-0 bg-gray-900 overflow-hidden">
-      {/* 顶部工具栏 - 透明居中 */}
-      {/* <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-4">
-        <h1 className="text-lg font-bold text-white drop-shadow-lg">截图工具</h1>
-        <label className="px-3 py-1.5 bg-blue-500/80 backdrop-blur-sm text-white text-sm rounded-lg cursor-pointer hover:bg-blue-600 transition-colors shadow-lg">
-          上传图片
-          <input
-            type="file"
-            accept="image/*"
-            onChange={handleImageUpload}
-            className="hidden"
-          />
-        </label>
-      </div> */}
 
       {/* 全屏 Canvas 容器 */}
       <div
@@ -763,6 +1034,7 @@ export default function ScreenshotApp() {
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
+          onDoubleClick={handleDoubleClick}
           className="w-full h-full object-cover"
           style={{ display: image ? "block" : "none" }}
         />
@@ -776,22 +1048,22 @@ export default function ScreenshotApp() {
         {/* 文字输入弹窗 */}
         {textPosition && (
           <div
-            className="absolute bg-gray-800 border border-gray-600 rounded-lg p-3 shadow-xl z-20"
+            className="absolute bg-gray-800/95 backdrop-blur-md border border-gray-600/50 rounded-lg p-3 shadow-2xl z-20"
             style={{
               left: `${textPosition.x / (canvasRef.current?.width || 1) * 100}%`,
               top: `${textPosition.y / (canvasRef.current?.height || 1) * 100}%`,
             }}
           >
             <input
+              ref={textInputRef}
               type="text"
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
               placeholder="输入文字..."
-              className="bg-gray-700 text-white px-3 py-2 rounded-lg border border-gray-600 focus:outline-none focus:border-blue-500 w-48"
-              autoFocus
+              className="bg-gray-700/80 text-white px-3 py-2 rounded-lg border border-gray-600/50 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/50 w-48"
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleAddText()
-                if (e.key === "Escape") setTextPosition(null)
+                if (e.key === "Escape") handleCancelTextEdit()
               }}
             />
             <div className="flex gap-2 mt-2">
@@ -802,7 +1074,7 @@ export default function ScreenshotApp() {
                 确定
               </button>
               <button
-                onClick={() => setTextPosition(null)}
+                onClick={handleCancelTextEdit}
                 className="flex-1 px-3 py-1 bg-gray-600 text-white rounded-lg hover:bg-gray-500 transition-colors text-sm"
               >
                 取消
@@ -812,7 +1084,7 @@ export default function ScreenshotApp() {
         )}
 
         {/* 选区尺寸信息 - 选区左下角 */}
-
+      
 
         {/* 选区完成后的工具栏 - 在选区下方，与保存关闭按钮在同一行 */}
         {selectionComplete && selection && showToolbar && (
@@ -852,20 +1124,6 @@ export default function ScreenshotApp() {
                   />
                 ))}
               </div>
-
-              {/* 线条粗细 */}
-              <div className="flex items-center gap-1.5 border-r border-gray-600 pr-1.5 mr-1">
-                <input
-                  type="range"
-                  min="1"
-                  max="10"
-                  value={strokeWidth}
-                  onChange={(e) => setStrokeWidth(Number(e.target.value))}
-                  className="w-16 accent-blue-500"
-                />
-                <span className="text-gray-400 text-xs w-3">{strokeWidth}</span>
-              </div>
-
               {/* 撤销/清除 */}
               <div className="flex items-center gap-0.5">
                 <button
@@ -890,7 +1148,18 @@ export default function ScreenshotApp() {
                 </button>
               </div>
             </div>
-
+                  {/* 线条粗细 */}
+            <div className="flex items-center gap-1.5 border-r border-gray-600 pr-1.5 mr-1">
+              <input
+                type="range"
+                min="1"
+                max="10"
+                value={strokeWidth}
+                onChange={(e) => setStrokeWidth(Number(e.target.value))}
+                className="w-16 accent-blue-500"
+              />
+              <span className="text-gray-400 text-xs w-3">{strokeWidth}</span>
+            </div>
             {/* 保存/关闭按钮 */}
             <button
               onClick={handleSave}
@@ -915,6 +1184,80 @@ export default function ScreenshotApp() {
             </div>
           </div>
         )}
+
+        {/* 保存成功弹窗 */}
+        <div
+          className={`fixed inset-0 z-50 flex items-center justify-center transition-opacity duration-500 ${
+            showSaveSuccess ? "opacity-100" : "opacity-0 pointer-events-none"
+          }`}
+        >
+          <div
+            className={`rounded-3xl p-8 transform transition-all duration-500 ${
+              showSaveSuccess ? "scale-100 translate-y-0" : "scale-90 translate-y-8"
+            }`}
+            style={{
+              backdropFilter: "blur(24px)",
+              WebkitBackdropFilter: "blur(24px)",
+              backgroundColor: "rgba(30, 30, 30, 0.92)",
+              boxShadow: "0 25px 80px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08)",
+              border: "1px solid rgba(255, 255, 255, 0.12)",
+            }}
+          >
+            <div className="flex flex-col items-center">
+              {/* 成功图标 */}
+              <div
+                className={`relative w-20 h-20 flex items-center justify-center mb-6 transition-all duration-500 ${
+                  showSaveSuccess ? "scale-100 opacity-100" : "scale-50 opacity-0"
+                }`}
+              >
+                {/* 外圈动画 */}
+                <div
+                  className={`absolute inset-0 rounded-full bg-gradient-to-r from-emerald-400 to-teal-400 opacity-30 ${
+                    showSaveSuccess ? "animate-ping" : ""
+                  }`}
+                  style={{ animationDuration: "1.5s" }}
+                />
+                {/* 内圈 */}
+                <div
+                  className="w-16 h-16 rounded-full bg-gradient-to-br from-emerald-400 to-teal-500 flex items-center justify-center shadow-lg"
+                  style={{
+                    boxShadow: "0 8px 32px rgba(52, 211, 153, 0.4)",
+                  }}
+                >
+                  <svg
+                    className="w-8 h-8 text-white"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2.5}
+                      d="M5 13l4 4L19 7"
+                    />
+                  </svg>
+                </div>
+              </div>
+              {/* 标题 */}
+              <h3
+                className={`text-xl font-bold text-white mb-2 transition-all duration-300 delay-150 ${
+                  showSaveSuccess ? "opacity-100 translate-y-0" : "opacity-0 translate-y-4"
+                }`}
+              >
+                保存成功
+              </h3>
+              {/* 描述 */}
+              <p
+                className={`text-sm text-gray-300 transition-all duration-300 delay-250 ${
+                  showSaveSuccess ? "opacity-100 translate-y-0" : "opacity-0 translate-y-4"
+                }`}
+              >
+                已复制到剪贴板
+              </p>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   )
